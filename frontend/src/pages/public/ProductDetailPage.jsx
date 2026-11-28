@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useMemo, useId } from 'react';
+import { useEffect, useState, useRef, useMemo, useId, lazy, Suspense } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { X, ChevronLeft, ChevronRight, Maximize2, Rotate3d } from 'lucide-react';
 import api, { getErrorMessage } from '../../services/apiClient';
@@ -16,7 +16,8 @@ import { WishlistButton } from '../../components/ui/WishlistButton';
 import { ProductCard } from '../../components/ui/ProductCard';
 import { WhatsAppIcon } from '../../components/ui/WhatsAppIcon';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@/components/ui/dialog';
-import { Spin360Video } from '../../components/product360/Spin360Video';
+// The 360° viewer (and GSAP's drag code) downloads only when a shopper opens it
+const Spin360Video = lazy(() => import('../../components/product360/Spin360Video').then((m) => ({ default: m.Spin360Video })));
 
 /* stock: -1 = unlimited / not tracked, 0 = out of stock, 1+ = units left (backend rule) */
 function StockBadge({ stock }) {
@@ -372,11 +373,13 @@ function ImageGallery({ product }) {
   const [show360, setShow360] = useState(false);
   const frame360 = (
     <div className="relative w-full md:max-w-[calc(100vh_-_14rem)] mx-auto aspect-square overflow-hidden rounded-2xl border border-gold/25">
-      <Spin360Video
-        src={mediaUrl(product.video_path)}
-        poster={product.video_poster ? mediaUrl(product.video_poster) : undefined}
-        label={product.name}
-      />
+      <Suspense fallback={<div className="h-full w-full shimmer-bg" role="status" aria-label="Loading 360° view" />}>
+        <Spin360Video
+          src={mediaUrl(product.video_path)}
+          poster={product.video_poster ? mediaUrl(product.video_poster) : undefined}
+          label={product.name}
+        />
+      </Suspense>
     </div>
   );
 

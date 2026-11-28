@@ -67,6 +67,26 @@ export function Spin360Video({ src, poster, label = 'this product', className = 
   const play = () => { videoRef.current?.play().catch(() => {}); };
   const pause = () => { videoRef.current?.pause(); };
 
+  /* A dropped connection (common on mobile data) shouldn't end the 360° view: reload
+     the video and carry on from the same spot. Only give up after repeated failures
+     (e.g. a format this device can't play). The counter resets once it plays again. */
+  const retriesRef = useRef(0);
+  const onError = () => {
+    const v = videoRef.current;
+    if (!v || retriesRef.current >= 2) { setFailed(true); return; }
+    retriesRef.current += 1;
+    const at = v.currentTime || 0;
+    window.setTimeout(() => {
+      const el = videoRef.current;
+      if (!el) return;
+      el.addEventListener('loadedmetadata', () => {
+        try { if (at > 0) el.currentTime = at; } catch { /* ignore */ }
+        if (autoRef.current) play();
+      }, { once: true });
+      el.load();
+    }, 700 * retriesRef.current);
+  };
+
   /* Some recordings (browser or screen recorders) don't store their length, so the
      browser reports Infinity and can't scrub. Seeking far ahead makes it work it out. */
   const fixingLengthRef = useRef(false);
@@ -208,9 +228,9 @@ export function Spin360Video({ src, poster, label = 'this product', className = 
         aria-hidden="true"
         onLoadedMetadata={onLoadedMetadata}
         onDurationChange={onDurationChange}
-        onCanPlay={() => setReady(true)}
+        onCanPlay={() => { setReady(true); retriesRef.current = 0; }}
         onSeeked={onSeeked}
-        onError={() => setFailed(true)}
+        onError={onError}
       />
 
       {/* Invisible element GSAP Draggable moves; its x drives the video position */}
