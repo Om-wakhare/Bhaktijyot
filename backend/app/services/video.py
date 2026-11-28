@@ -57,9 +57,11 @@ def optimize_video(src: Path, dst: Path, poster: Path) -> bool:
         log.info("FFmpeg not available: keeping the uploaded video as it is")
         return False
 
+    # Fit inside 720×720 keeping the shape, only ever shrinking (commas escaped for
+    # the filter syntax); even dimensions are required by H.264.
     scale = (
-        f"scale={LONGEST_SIDE}:{LONGEST_SIDE}:force_original_aspect_ratio=decrease"
-        ":force_divisible_by=2,fps=30,format=yuv420p"
+        f"scale=w=min({LONGEST_SIDE}\\,iw):h=min({LONGEST_SIDE}\\,ih)"
+        ":force_original_aspect_ratio=decrease:force_divisible_by=2,fps=30,format=yuv420p"
     )
     ok = _run([
         exe, "-y", "-hide_banner", "-loglevel", "error",
