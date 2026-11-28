@@ -114,7 +114,7 @@ export function VerifyCertificatePage() {
             type="text"
             value={code}
             onChange={(e) => setCode(e.target.value)}
-            placeholder="Certificate code, e.g. 3F9A1C0B7E"
+            placeholder="Certificate ID, e.g. BJ-2026-001 or 3F9A1C0B7E"
             autoComplete="off"
             autoCapitalize="characters"
             spellCheck={false}
@@ -186,8 +186,8 @@ export function VerifyCertificatePage() {
                 )}
                 <dl className="grid grid-cols-2 gap-4 text-sm flex-1">
                   <div>
-                    <dt className="text-xs text-espresso/70 uppercase tracking-wider mb-1">Certificate Code</dt>
-                    <dd className="font-semibold text-espresso font-mono break-all">{result.certificate_code}</dd>
+                    <dt className="text-xs text-espresso/70 uppercase tracking-wider mb-1">Certificate ID</dt>
+                    <dd className="font-semibold text-espresso font-mono break-all">{result.certificate_data?.certificate_no || result.certificate_code}</dd>
                   </div>
                   {result.created_at && (
                     <div>

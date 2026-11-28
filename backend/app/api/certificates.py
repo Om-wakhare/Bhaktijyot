@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import re
@@ -7,7 +8,9 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 from PIL import Image, UnidentifiedImageError
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -15,7 +18,13 @@ from app.core.security import get_current_admin
 from app.db.session import get_db
 from app.models.certificate import Certificate
 from app.schemas.certificate import CertificateListResponse, CertificateRead
-from app.services.certificate_renderer import generate_certificate_image
+from app.services.certificate_renderer import (
+    SLOT_KEYS,
+    CertificateTextError,
+    clean_text,
+    generate_certificate_image,
+    preview_certificate,
+)
 from app.services.storage import delete_public_file, is_inside, public_path, public_to_disk
 
 router = APIRouter(prefix="/certificates", tags=["certificates"])
@@ -43,6 +52,75 @@ def _check_image_bytes(content: bytes, max_bytes: int, what: str) -> None:
         Image.open(io.BytesIO(content)).verify()
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
         raise HTTPException(400, f"{what} is not a readable image.")
+
+
+# Fields a certificate can carry (portrait slots + legacy landscape fields)
+_DATA_KEYS = set(SLOT_KEYS) | {"size", "report_for"}
+MAX_VALUE_CHARS = 200  # hard ceiling; whether text fits is decided by the renderer
+
+
+def _parse_certificate_data(raw: Optional[str]) -> Dict[str, Any]:
+    """Validate and tidy the JSON of certificate fields (unknown keys are ignored)."""
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        raise HTTPException(400, "certificate_data must be a valid JSON object")
+    if not isinstance(parsed, dict):
+        raise HTTPException(400, "certificate_data must be a JSON object")
+    data: Dict[str, Any] = {}
+    for key, value in parsed.items():
+        if key == "qr_image_path" and value:
+            data[key] = str(value)
+            continue
+        if key not in _DATA_KEYS or value is None:
+            continue
+        if not isinstance(value, (str, int, float)):
+            raise HTTPException(400, f"{key} must be text")
+        text = clean_text(value)
+        if len(text) > MAX_VALUE_CHARS:
+            raise HTTPException(400, f"{key} is longer than {MAX_VALUE_CHARS} characters")
+        if text:
+            data[key] = text
+    return data
+
+
+def _number_taken(db: Session, number: str) -> bool:
+    """Is this certificate number already printed on (or issued as the code of) another certificate?"""
+    n = number.strip().upper()
+    if not n:
+        return False
+    return db.query(Certificate.id).filter(or_(
+        Certificate.certificate_code == n,
+        func.upper(Certificate.certificate_data["certificate_no"].as_string()) == n,
+    )).first() is not None
+
+
+async def _read_photo(product_image: Optional[UploadFile]) -> Optional[tuple[bytes, str]]:
+    if product_image is None or not product_image.filename:
+        return None
+    ext = Path(product_image.filename).suffix.lower()
+    if ext not in _IMAGE_EXTS:
+        raise HTTPException(400, "Gemstone photo must be a PNG, JPG or WebP image.")
+    content = await product_image.read(MAX_PHOTO_BYTES + 1)
+    _check_image_bytes(content, MAX_PHOTO_BYTES, "Gemstone photo")
+    return content, ext
+
+
+def _text_problem_response(problems: Dict[str, str]) -> JSONResponse:
+    labels = {
+        "certificate_no": "Certificate ID", "issue_date": "Date of issue", "stone_name": "Name of the stone",
+        "colour": "Colour", "shape": "Shape", "transparency": "Transparency", "hardness": "Hardness",
+        "magnification": "Magnification", "treatment": "Treatment", "remark": "Remark", "on_behalf": "On behalf",
+        "weight": "Weight", "cut": "Cut", "ri": "Refractive index", "specific_gravity": "Specific gravity",
+        "observation": "Observation", "origin": "Origin",
+    }
+    summary = " · ".join(f"{labels.get(k, k)}: {v}" for k, v in problems.items())
+    return JSONResponse(status_code=422, content={
+        "detail": f"Some details won't print properly. {summary}",
+        "fields": problems,
+    })
 
 
 def _find_template(name: str) -> Optional[Path]:
@@ -118,6 +196,36 @@ def delete_template(template_name: str, _: str = Depends(get_current_admin)):
 
 # ── Certificate generation ─────────────────────────────────────────────────────
 
+@router.post("/preview")
+async def preview_certificate_endpoint(
+    template_name: str = Form(...),
+    product_image: Optional[UploadFile] = File(default=None),
+    certificate_data: Optional[str] = Form(default=None),
+    db: Session = Depends(get_db),
+    _: str = Depends(get_current_admin),
+):
+    """Exactly what would be printed (smaller JPEG) plus how each field fits. Nothing is saved."""
+    bg_path = _find_template(template_name)
+    if bg_path is None:
+        raise HTTPException(404, f"Template '{template_name}' not found")
+    data = _parse_certificate_data(certificate_data)
+    data.pop("qr_image_path", None)
+    photo = await _read_photo(product_image)
+    jpeg, report = await run_in_threadpool(
+        preview_certificate, bg_path, io.BytesIO(photo[0]) if photo else None, data,
+    )
+    problems = {k: v["message"] for k, v in report.items() if v["status"] in ("too_long", "unprintable")}
+    if data.get("certificate_no") and _number_taken(db, data["certificate_no"]):
+        problems["certificate_no"] = "A certificate with this number already exists. Use a different number."
+        report["certificate_no"] = {**report.get("certificate_no", {}), "status": "duplicate",
+                                    "message": problems["certificate_no"]}
+    return {
+        "image": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii"),
+        "fields": report,
+        "problems": problems,
+    }
+
+
 @router.post("", response_model=CertificateRead, status_code=status.HTTP_201_CREATED)
 async def create_certificate(
     template_name: Optional[str] = Form(default=None),
@@ -133,9 +241,10 @@ async def create_certificate(
     - template_name: stem name of a stored template (required)
     - product_image: gemstone photo (optional)
     - certificate_data: JSON object with gemstone fields
-    - free_text: extra lines appended after structured fields
+    - free_text: extra lines (legacy landscape template only)
+
+    Refused with 422 (nothing saved) if any field would not print properly.
     """
-    # Resolve template
     if not template_name:
         raise HTTPException(400, "template_name is required — upload a template first")
     bg_path = _find_template(template_name)
@@ -143,35 +252,15 @@ async def create_certificate(
         raise HTTPException(404, f"Template '{template_name}' not found")
     bg_rel_path = f"static/uploads/cert_templates/{bg_path.name}"
 
-    # Save optional gemstone photo
-    product_image_path: Optional[Path] = None
-    product_rel_path: Optional[str] = None
-    if product_image is not None and product_image.filename:
-        prod_ext = Path(product_image.filename).suffix.lower()
-        if prod_ext not in _IMAGE_EXTS:
-            raise HTTPException(400, "Gemstone photo must be a PNG, JPG or WebP image.")
-        content = await product_image.read(MAX_PHOTO_BYTES + 1)
-        _check_image_bytes(content, MAX_PHOTO_BYTES, "Gemstone photo")
-        prod_dir = settings.UPLOAD_DIR / settings.PRODUCT_SUBDIR
-        prod_dir.mkdir(parents=True, exist_ok=True)
-        prod_filename = f"cert_product_{uuid.uuid4().hex[:12]}{prod_ext}"
-        product_image_path = prod_dir / prod_filename
-        product_image_path.write_bytes(content)
-        product_rel_path = public_path("uploads", settings.PRODUCT_SUBDIR, prod_filename)
+    parsed_data = _parse_certificate_data(certificate_data)
+    if parsed_data.get("certificate_no") and _number_taken(db, parsed_data["certificate_no"]):
+        raise HTTPException(409, f"A certificate numbered {parsed_data['certificate_no']} already exists. "
+                                 "Use a different number, or leave it empty for an automatic one.")
 
-    # Parse structured fields
-    parsed_data: Optional[Dict[str, Any]] = None
-    if certificate_data:
-        try:
-            parsed = json.loads(certificate_data)
-            if isinstance(parsed, dict):
-                parsed_data = parsed
-        except json.JSONDecodeError:
-            raise HTTPException(400, "certificate_data must be a valid JSON object")
     # A QR image may only come from our own uploads folder, never an arbitrary server path.
     # The renderer gets the disk path; what we store (and show publicly) keeps the public path.
-    render_data = dict(parsed_data) if parsed_data else None
-    if parsed_data and parsed_data.get("qr_image_path"):
+    render_data = dict(parsed_data)
+    if parsed_data.get("qr_image_path"):
         qr = public_to_disk(str(parsed_data["qr_image_path"]))
         if qr is None or not is_inside(qr, settings.UPLOAD_DIR) or not qr.is_file():
             parsed_data.pop("qr_image_path", None)
@@ -179,21 +268,36 @@ async def create_certificate(
         else:
             render_data["qr_image_path"] = str(qr)
 
+    photo = await _read_photo(product_image)
     certificate_code = uuid.uuid4().hex[:10].upper()
+    while db.query(Certificate.id).filter(Certificate.certificate_code == certificate_code).first():
+        certificate_code = uuid.uuid4().hex[:10].upper()
 
     # Pillow renders a 300-DPI A4 image + PDF: run it off the event loop
-    certificate_code, generated_rel_path = await run_in_threadpool(
-        generate_certificate_image,
-        background_path=bg_path,
-        product_image_path=product_image_path,
-        certificate_data=render_data,
-        free_text=free_text,
-        certificate_code=certificate_code,
-    )
+    try:
+        certificate_code, generated_rel_path = await run_in_threadpool(
+            generate_certificate_image,
+            background_path=bg_path,
+            product_image_path=io.BytesIO(photo[0]) if photo else None,
+            certificate_data=render_data,
+            free_text=free_text,
+            certificate_code=certificate_code,
+        )
+    except CertificateTextError as exc:
+        return _text_problem_response(exc.problems)
+
+    # Keep the gemstone photo only once the certificate exists
+    product_rel_path: Optional[str] = None
+    if photo:
+        prod_dir = settings.UPLOAD_DIR / settings.PRODUCT_SUBDIR
+        prod_dir.mkdir(parents=True, exist_ok=True)
+        prod_filename = f"cert_product_{uuid.uuid4().hex[:12]}{photo[1]}"
+        (prod_dir / prod_filename).write_bytes(photo[0])
+        product_rel_path = public_path("uploads", settings.PRODUCT_SUBDIR, prod_filename)
 
     certificate = Certificate(
         certificate_code=certificate_code,
-        certificate_data=parsed_data,
+        certificate_data=parsed_data or None,
         free_text=free_text,
         background_image_path=bg_rel_path,
         product_image_path=product_rel_path,
@@ -210,8 +314,16 @@ async def create_certificate(
 @router.get("/verify/{certificate_code}", response_model=CertificateRead)
 def verify_certificate(certificate_code: str, db: Session = Depends(get_db)):
     # Codes are issued in upper case; accept whatever case customers type
-    code = certificate_code.strip().upper()
-    cert = db.query(Certificate).filter(Certificate.certificate_code == code).first()
+    code = clean_text(certificate_code).upper()
+    if not code:
+        raise HTTPException(404, "Certificate not found")
+    # Customers may type the automatic code or the number printed as the Certificate ID
+    cert = (
+        db.query(Certificate).filter(Certificate.certificate_code == code).first()
+        or db.query(Certificate).filter(
+            func.upper(Certificate.certificate_data["certificate_no"].as_string()) == code
+        ).first()
+    )
     if not cert:
         raise HTTPException(404, "Certificate not found")
     return cert
@@ -234,7 +346,12 @@ def admin_list_certificates(
 
     query = db.query(Certificate)
     if search and search.strip():
-        query = query.filter(Certificate.certificate_code.ilike(f"%{search.strip()}%"))
+        term = f"%{search.strip()}%"
+        query = query.filter(or_(
+            Certificate.certificate_code.ilike(term),
+            Certificate.certificate_data["certificate_no"].as_string().ilike(term),
+            Certificate.certificate_data["stone_name"].as_string().ilike(term),
+        ))
 
     total = query.count()
     items = (

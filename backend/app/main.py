@@ -89,6 +89,10 @@ def create_app() -> FastAPI:
             log.warning("SECURITY: JWT_SECRET_KEY is a default value — set a long random secret.")
         if settings.ADMIN_PASSWORD in INSECURE_ADMIN_PASSWORDS:
             log.warning("SECURITY: ADMIN_PASSWORD is a default/weak value — change it.")
+        from app.services.certificate_renderer import COMPLEX_LAYOUT
+        if not COMPLEX_LAYOUT:
+            log.warning("Pillow has no complex text layout (raqm): Hindi text on certificates will be refused")
+
         # Product videos are converted for the 360° view only when FFmpeg is present
         from app.services.video import ffmpeg_path
         if ffmpeg_path():
