@@ -1,7 +1,8 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Optional
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _BASE = Path(__file__).resolve().parent.parent.parent
@@ -64,8 +65,19 @@ class Settings(BaseSettings):
     GENERATED_DIR: Path = _BASE / "generated"
     BACKGROUND_SUBDIR: str = "backgrounds"
     PRODUCT_SUBDIR: str = "products"
-    CERT_TEMPLATES_DIR: Path = _BASE / "uploads" / "cert_templates"
-    TERMS_TEMPLATE_PATH: Path = _BASE / "uploads" / "templates" / "terms.png"
+    # Default to folders inside UPLOAD_DIR: templates are served from
+    # static/uploads/cert_templates/, so they must live under UPLOAD_DIR, and a
+    # volume set via UPLOAD_DIR then keeps them across deploys too.
+    CERT_TEMPLATES_DIR: Optional[Path] = None
+    TERMS_TEMPLATE_PATH: Optional[Path] = None
+
+    @model_validator(mode="after")
+    def _paths_follow_upload_dir(self) -> "Settings":
+        if self.CERT_TEMPLATES_DIR is None:
+            self.CERT_TEMPLATES_DIR = self.UPLOAD_DIR / "cert_templates"
+        if self.TERMS_TEMPLATE_PATH is None:
+            self.TERMS_TEMPLATE_PATH = self.UPLOAD_DIR / "templates" / "terms.png"
+        return self
 
 
 @lru_cache
