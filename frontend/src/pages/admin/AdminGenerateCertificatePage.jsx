@@ -102,7 +102,7 @@ function imageFileError(file, maxBytes, what) {
 async function smallPhoto(file) {
   try {
     const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
-    const scale = Math.min(1, 600 / Math.max(bmp.width, bmp.height));
+    const scale = Math.min(1, 320 / Math.max(bmp.width, bmp.height));
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(bmp.width * scale);
     canvas.height = Math.round(bmp.height * scale);
@@ -115,6 +115,23 @@ async function smallPhoto(file) {
 }
 
 const PROBLEM = new Set(['too_long', 'unprintable', 'duplicate']);
+const PREVIEW_DELAY_MS = 250; // wait this long after the last keystroke
+
+/** The preview's fit report arrives base64-encoded (UTF-8 JSON) in a response header. */
+function readFitHeader(value) {
+  if (!value) return { fields: {}, problems: {} };
+  const bytes = Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+/** Error bodies come back as a Blob when we asked for an image: turn them into JSON again. */
+async function previewError(err) {
+  const body = err?.response?.data;
+  if (body instanceof Blob) {
+    try { err.response.data = JSON.parse(await body.text()); } catch { /* keep generic message */ }
+  }
+  return getErrorMessage(err, 'Could not update the preview.');
+}
 
 export function AdminGenerateCertificatePage() {
   const toast = useToast();
@@ -259,35 +276,54 @@ export function AdminGenerateCertificatePage() {
   };
 
   // ── Live preview: exactly what will be printed ───────────────────────────
-  const [preview, setPreview] = useState(null);   // { image, fields, problems }
+  // At most one request in flight; while it runs, keystrokes only mark the preview as
+  // out of date, and as soon as it returns the newest details are sent. The server
+  // never works through a queue of old versions.
+  const [preview, setPreview] = useState(null);   // { url, fields, problems }
   const [previewing, setPreviewing] = useState(false);
-  const [previewError, setPreviewError] = useState('');
-  const requestId = useRef(0);
+  const [previewError, setPreviewErrorMsg] = useState('');
   const data = useMemo(() => cleanFields(fields), [fields]);
+  const latestRef = useRef({});
+  latestRef.current = { data, selectedTemplate, previewPhoto };
+  const inFlightRef = useRef(false);
+  const staleRef = useRef(false);
+  const urlRef = useRef('');
+
+  useEffect(() => () => { if (urlRef.current) URL.revokeObjectURL(urlRef.current); }, []);
+
+  const runPreview = useCallback(async () => {
+    if (inFlightRef.current) { staleRef.current = true; return; }
+    const { data: d, selectedTemplate: tpl, previewPhoto: photo } = latestRef.current;
+    if (!tpl) return;
+    inFlightRef.current = true;
+    staleRef.current = false;
+    try {
+      const fd = new FormData();
+      fd.append('template_name', tpl);
+      fd.append('certificate_data', JSON.stringify(d));
+      if (photo) fd.append('product_image', photo, 'preview.jpg');
+      const res = await api.post('/certificates/preview', fd, { ...MULTIPART, responseType: 'blob' });
+      const fit = readFitHeader(res.headers?.['x-certificate-fit']);
+      const url = URL.createObjectURL(res.data);
+      if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+      urlRef.current = url;
+      setPreview({ url, fields: fit.fields || {}, problems: fit.problems || {} });
+      setPreviewErrorMsg('');
+    } catch (err) {
+      setPreviewErrorMsg(await previewError(err));
+    } finally {
+      inFlightRef.current = false;
+      if (staleRef.current) runPreview();   // details changed meanwhile: show the newest
+      else setPreviewing(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (!selectedTemplate || result) return undefined;
-    const id = ++requestId.current;
     setPreviewing(true);
-    const timer = window.setTimeout(async () => {
-      try {
-        const fd = new FormData();
-        fd.append('template_name', selectedTemplate);
-        fd.append('certificate_data', JSON.stringify(data));
-        if (previewPhoto) fd.append('product_image', previewPhoto, 'preview.jpg');
-        const res = await api.post('/certificates/preview', fd, MULTIPART);
-        if (id !== requestId.current) return;
-        setPreview(res.data);
-        setPreviewError('');
-      } catch (err) {
-        if (id !== requestId.current) return;
-        setPreviewError(getErrorMessage(err, 'Could not update the preview.'));
-      } finally {
-        if (id === requestId.current) setPreviewing(false);
-      }
-    }, 600);
+    const timer = window.setTimeout(runPreview, PREVIEW_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [data, selectedTemplate, previewPhoto, result]);
+  }, [data, selectedTemplate, previewPhoto, result, runPreview]);
 
   const fieldStatus = (key) => preview?.fields?.[key];
   const problemFor = (key) => serverProblems[key] || (PROBLEM.has(fieldStatus(key)?.status) ? fieldStatus(key).message : '');
@@ -555,9 +591,9 @@ export function AdminGenerateCertificatePage() {
             ) : (
               <div className="space-y-2">
                 <div className="relative">
-                  {preview?.image ? (
+                  {preview?.url ? (
                     <img
-                      src={preview.image}
+                      src={preview.url}
                       alt="Live preview of the certificate"
                       className={cn('border border-espresso/10 rounded-xl w-full object-contain transition-opacity', previewing && 'opacity-70')}
                     />

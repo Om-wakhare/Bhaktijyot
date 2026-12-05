@@ -22,7 +22,7 @@ import re
 import struct
 import unicodedata
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -508,13 +508,27 @@ def _prepare_data(certificate_data: Optional[Dict[str, Any]], certificate_code: 
     return data
 
 
-def _open_canvas(background_path: Path) -> Image.Image:
-    with Image.open(background_path) as bg:
+@lru_cache(maxsize=6)
+def _template_image(path: str, mtime_ns: int, size: Tuple[int, int]) -> Image.Image:
+    """Decoded + resized template, kept in memory (re-read automatically if the file changes)."""
+    with Image.open(path) as bg:
         bg = bg.convert("RGBA")
-        size = A4_LANDSCAPE if bg.width >= bg.height else A4_PORTRAIT
         if bg.size != size:
             bg = bg.resize(size, Image.Resampling.LANCZOS)
         return bg
+
+
+def _template_is_portrait(background_path: Path) -> bool:
+    with Image.open(background_path) as bg:   # reads only the header
+        return bg.height > bg.width
+
+
+def _open_canvas(background_path: Path, width: Optional[int] = None) -> Image.Image:
+    """A fresh copy of the template at A4 size (or scaled to `width`, keeping A4 proportions)."""
+    a4 = A4_PORTRAIT if _template_is_portrait(background_path) else A4_LANDSCAPE
+    size = a4 if width is None else (width, round(width * a4[1] / a4[0]))
+    st = Path(background_path).stat()
+    return _template_image(str(background_path), st.st_mtime_ns, size).copy()
 
 
 def fit_portrait(data: Dict[str, Any], scale: float) -> Dict[str, FieldFit]:
@@ -554,19 +568,42 @@ def problems_of(fits: Dict[str, FieldFit]) -> Dict[str, str]:
     return {k: f.message for k, f in fits.items() if f.status in ("too_long", "unprintable")}
 
 
+PREVIEW_WIDTH = 900  # px; the admin page shows it at about 500 px, so this stays sharp on most screens
+
+
 def preview_certificate(
     background_path: Path,
     product_image_path: Optional[Path],
     certificate_data: Optional[Dict[str, Any]],
     free_text: Optional[str] = None,
-    width: int = 1240,
+    width: int = PREVIEW_WIDTH,
 ) -> Tuple[bytes, Dict[str, Dict[str, Any]]]:
-    """Smaller JPEG of exactly what would be printed, plus the fitting report."""
-    image, fits = render_certificate(background_path, product_image_path, certificate_data,
-                                     free_text, certificate_code="PREVIEW")
-    image.thumbnail((width, width * 2), Image.Resampling.LANCZOS)
+    """Small JPEG of what will be printed, plus the fitting report.
+
+    Fitting (sizes, line breaks, too long or not) is decided at full A4 print
+    size, exactly as for the real certificate; only the drawing happens at
+    preview size, so the preview is fast but shows the same layout.
+    """
+    if not _template_is_portrait(background_path):   # old landscape templates: full render
+        image, fits = render_certificate(background_path, product_image_path, certificate_data,
+                                         free_text, certificate_code="PREVIEW")
+        image.thumbnail((width, width * 2), Image.Resampling.LANCZOS)
+    else:
+        data = _prepare_data(certificate_data, "PREVIEW")
+        fits = fit_portrait(data, A4_PORTRAIT[0] / DESIGN_W)          # print-accurate decisions
+        canvas = _open_canvas(background_path, width)
+        draw = ImageDraw.Draw(canvas)
+        shrink = width / A4_PORTRAIT[0]
+        scale = width / DESIGN_W
+        for slot in PORTRAIT_SLOTS:
+            fit = fits[slot.key]
+            if fit.size_px:
+                draw_fit(draw, replace(fit, size_px=max(1, round(fit.size_px * shrink))), slot, scale)
+        if product_image_path:
+            _paste_cover(canvas, product_image_path, _scaled_box(PHOTO_BOX, scale))
+        image = canvas.convert("RGB")
     buf = io.BytesIO()
-    image.save(buf, "JPEG", quality=85, optimize=True)
+    image.save(buf, "JPEG", quality=76, optimize=True, progressive=True)
     return buf.getvalue(), {k: f.as_dict() for k, f in fits.items()}
 
 
