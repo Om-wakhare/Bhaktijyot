@@ -103,7 +103,7 @@ export function AdminManageCertificatesPage() {
             <Input
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Search code"
+              placeholder="Search number, code or stone"
               aria-label="Search certificate code"
               className="w-48"
             />
@@ -140,7 +140,10 @@ export function AdminManageCertificatesPage() {
                   const pdf = pdfUrl(c.generated_image_path);
                   return (
                     <tr key={c.id} className="hover:bg-ivory">
-                      <td className="px-4 py-3 font-semibold text-espresso whitespace-nowrap">{c.certificate_code}</td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="font-semibold text-espresso">{c.certificate_data?.certificate_no || c.certificate_code}</div>
+                        {c.certificate_data?.stone_name && <div className="text-xs text-espresso/70">{c.certificate_data.stone_name}</div>}
+                      </td>
                       <td className="px-4 py-3 text-espresso/80 whitespace-nowrap">{formatDateTime(c.created_at)}</td>
                       <td className="px-4 py-3">
                         <div className="flex items-center justify-end gap-2">
