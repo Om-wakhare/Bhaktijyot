@@ -121,6 +121,8 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        # The certificate preview sends its fit report in a header next to the image
+        expose_headers=["X-Certificate-Fit"],
     )
 
     # API routes

@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from PIL import Image, UnidentifiedImageError
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -219,11 +219,14 @@ async def preview_certificate_endpoint(
         problems["certificate_no"] = "A certificate with this number already exists. Use a different number."
         report["certificate_no"] = {**report.get("certificate_no", {}), "status": "duplicate",
                                     "message": problems["certificate_no"]}
-    return {
-        "image": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii"),
-        "fields": report,
-        "problems": problems,
-    }
+    # The image goes as plain JPEG bytes (a third smaller than base64 in JSON); the
+    # fit report rides along in a header, base64-encoded so it stays ASCII.
+    fit = json.dumps({"fields": report, "problems": problems}, ensure_ascii=False).encode("utf-8")
+    return Response(
+        content=jpeg,
+        media_type="image/jpeg",
+        headers={"X-Certificate-Fit": base64.b64encode(fit).decode("ascii"), "Cache-Control": "no-store"},
+    )
 
 
 @router.post("", response_model=CertificateRead, status_code=status.HTTP_201_CREATED)
