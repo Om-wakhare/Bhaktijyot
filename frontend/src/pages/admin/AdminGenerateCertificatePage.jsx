@@ -7,6 +7,11 @@ import {
 import { useToast } from '../../components/admin/Toast';
 import { useConfirm } from '../../components/admin/ConfirmDialog';
 import { fileExt, formatBytes, formatDateTime } from '../../components/admin/adminUtils';
+import { CertificateLayoutEditor } from '../../components/admin/certificates/CertificateLayoutEditor';
+import { NewTypeDialog } from '../../components/admin/certificates/NewTypeDialog';
+import {
+  PLACEHOLDERS, certificateData, layoutFromType, layoutPayload, sameLayout,
+} from '../../components/admin/certificates/certificateLayout';
 
 // MIME types + extensions: Android file pickers filter on MIME type, desktop browsers on extension.
 const IMAGE_ACCEPT = 'image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp';
@@ -16,64 +21,24 @@ const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
 const MAX_VALUE_CHARS = 200; // server ceiling; whether it fits is decided by the live preview
 const MULTIPART = { headers: { 'Content-Type': 'multipart/form-data' } };
 
-/* Every field printed on the certificate, in form order. */
-const SECTIONS = [
-  {
-    title: 'Identification',
-    fields: [
-      { key: 'certificate_no', label: 'Certificate No', placeholder: 'e.g. BJ-2026-001', hint: 'Leave empty for an automatic number. Customers can verify with either.' },
-      { key: 'issue_date', label: 'Date of issue', type: 'date' },
-      { key: 'stone_name', label: 'Name of the stone', placeholder: 'e.g. Yellow Sapphire (Pukhraj)', wide: true },
-    ],
-  },
-  {
-    title: 'Left column',
-    fields: [
-      { key: 'colour', label: 'Colour', placeholder: 'e.g. Golden Yellow' },
-      { key: 'shape', label: 'Shape', placeholder: 'e.g. Oval' },
-      { key: 'transparency', label: 'Transparency', placeholder: 'e.g. Transparent' },
-      { key: 'hardness', label: 'Hardness', placeholder: 'e.g. 9 (Mohs)' },
-      { key: 'magnification', label: 'Magnification', placeholder: 'e.g. 10× loupe' },
-      { key: 'treatment', label: 'Treatment', placeholder: 'e.g. No indication of heating' },
-    ],
-  },
-  {
-    title: 'Right column',
-    fields: [
-      { key: 'weight', label: 'Weight', placeholder: 'e.g. 5.25 Cts (5.8 Ratti)' },
-      { key: 'cut', label: 'Cut', placeholder: 'e.g. Brilliant' },
-      { key: 'ri', label: 'Refractive index (RI)', placeholder: 'e.g. 1.762 – 1.770' },
-      { key: 'specific_gravity', label: 'Specific gravity', placeholder: 'e.g. 3.99 – 4.01' },
-      { key: 'observation', label: 'Observation', placeholder: 'e.g. Natural silk inclusions' },
-      { key: 'origin', label: 'Origin', placeholder: 'e.g. Ceylon (Sri Lanka)' },
-    ],
-  },
-  {
-    title: 'Remark & on behalf of',
-    fields: [
-      { key: 'remark', label: 'Remark', placeholder: 'e.g. Certified natural gemstone' },
-      { key: 'on_behalf', label: 'On behalf of', placeholder: 'Customer or company name' },
-    ],
-  },
-];
+/* The template's own 14 fields: used when a template's fields can't be changed. */
+const TEMPLATE_FIELDS = [
+  ['colour', 'Color'], ['shape', 'Shape'], ['transparency', 'Transparency'], ['hardness', 'Hardness'],
+  ['magnification', 'Magnification'], ['treatment', 'Treatment'], ['remark', 'Remark'], ['on_behalf', 'On Behalf'],
+  ['weight', 'Weight'], ['cut', 'Cut'], ['ri', 'Refractive Index (RI)'], ['specific_gravity', 'Specific Gravity'],
+  ['observation', 'Observation'], ['origin', 'Origin'],
+].map(([id, label]) => ({ id, label, enabled: true }));
 
 const today = () => new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD in local time
 
-const emptyFields = () => ({
-  ...Object.fromEntries(SECTIONS.flatMap((s) => s.fields.map((f) => [f.key, '']))),
-  issue_date: today(),
-  // Old landscape template only
-  size: '',
-  report_for: '',
-});
+const emptyBase = () => ({ certificate_no: '', issue_date: today(), stone_name: '' });
+const emptyExtras = () => ({ size: '', report_for: '' }); // old landscape template only
 
-function cleanFields(fields) {
-  const data = {};
-  Object.entries(fields).forEach(([k, v]) => {
-    const t = String(v ?? '').replace(/\s+/g, ' ').trim();
-    if (t) data[k] = t;
-  });
-  return data;
+/** "NAME OF THE RUDRAKSHA" / "name of the rudraksha" → "Name of the rudraksha" for form labels. */
+function sentenceCase(text, fallback) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!t) return fallback;
+  return t.charAt(0).toUpperCase() + t.slice(1).toLowerCase();
 }
 
 function pdfUrl(pngPath) {
@@ -114,7 +79,7 @@ async function smallPhoto(file) {
   }
 }
 
-const PROBLEM = new Set(['too_long', 'unprintable', 'duplicate']);
+const PROBLEM = new Set(['too_long', 'unprintable', 'invalid', 'duplicate']);
 const PREVIEW_DELAY_MS = 250; // wait this long after the last keystroke
 
 /** The preview's fit report arrives base64-encoded (UTF-8 JSON) in a response header. */
@@ -243,27 +208,161 @@ export function AdminGenerateCertificatePage() {
     }
   };
 
+  // ── Certificate type: title, tags and fields ─────────────────────────────
+  const [types, setTypes] = useState([]);
+  const [typesLoading, setTypesLoading] = useState(true);
+  const [typesError, setTypesError] = useState('');
+  const [selectedTypeId, setSelectedTypeId] = useState(null);
+  const [layout, setLayout] = useState(null);          // working copy (applies to this certificate)
+  const [typeBusy, setTypeBusy] = useState('');        // 'save' | 'create' | 'delete'
+  const [newTypeOpen, setNewTypeOpen] = useState(false);
+  const [newTypeError, setNewTypeError] = useState('');
+
+  const selectedType = types.find((t) => t.id === selectedTypeId) || null;
+  const savedLayout = useMemo(() => layoutFromType(selectedType), [selectedType]);
+
+  const fetchTypes = useCallback(async () => {
+    setTypesLoading(true);
+    setTypesError('');
+    try {
+      const res = await api.get('/certificates/types');
+      const list = Array.isArray(res.data) ? res.data : [];
+      // Runs on page load (and on retry): start with the first type
+      setTypes(list);
+      setSelectedTypeId(list[0]?.id ?? null);
+      setLayout(layoutFromType(list[0]));
+    } catch (err) {
+      setTypesError(getErrorMessage(err, 'Could not load the certificate types.'));
+    } finally {
+      setTypesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { fetchTypes(); }, [fetchTypes]);
+
+  // Icons (cut from the chosen template), default fields and limits
+  const [library, setLibrary] = useState(null);
+  const [libraryError, setLibraryError] = useState('');
+  const [libraryLoading, setLibraryLoading] = useState(false);
+  const fetchLibrary = useCallback(async (templateName) => {
+    if (!templateName) { setLibrary(null); return; }
+    setLibraryLoading(true);
+    setLibraryError('');
+    try {
+      const res = await api.get('/certificates/field-library', { params: { template_name: templateName } });
+      setLibrary(res.data);
+    } catch (err) {
+      setLibrary(null);
+      setLibraryError(getErrorMessage(err, 'Could not load the field icons.'));
+    } finally {
+      setLibraryLoading(false);
+    }
+  }, []);
+  useEffect(() => { fetchLibrary(selectedTemplate); }, [selectedTemplate, fetchLibrary]);
+
+  const customLayout = !!library?.supported && !!layout;
+  const layoutDirty = !!layout && !sameLayout(layout, savedLayout);
+
+  const selectType = async (id) => {
+    if (id === selectedTypeId) return;
+    const next = types.find((t) => t.id === id);
+    if (layoutDirty) {
+      const ok = await confirm({
+        title: `Switch to “${next?.name}”?`,
+        message: `Your unsaved changes to “${selectedType?.name}” (title, tags or fields) will be lost. Values you typed stay.`,
+        confirmLabel: 'Switch type',
+      });
+      if (!ok) return;
+    }
+    setSelectedTypeId(id);
+    setLayout(layoutFromType(next));
+  };
+
+  const saveType = async () => {
+    if (!selectedType || !layout) return;
+    setTypeBusy('save');
+    try {
+      const res = await api.put(`/certificates/types/${selectedType.id}`, layoutPayload(layout));
+      setTypes((list) => list.map((t) => (t.id === res.data.id ? res.data : t)));
+      setLayout(layoutFromType(res.data));
+      toast.success(`Saved “${res.data.name}”`);
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Could not save the certificate type.'));
+    } finally {
+      setTypeBusy('');
+    }
+  };
+
+  const createType = async (name) => {
+    if (!layout) return;
+    setTypeBusy('create');
+    setNewTypeError('');
+    try {
+      const res = await api.post('/certificates/types', { ...layoutPayload(layout), name });
+      setTypes((list) => [...list, res.data]);
+      setSelectedTypeId(res.data.id);
+      setLayout(layoutFromType(res.data));
+      setNewTypeOpen(false);
+      toast.success(`New type “${res.data.name}” saved`);
+    } catch (err) {
+      setNewTypeError(getErrorMessage(err, 'Could not save the new type.'));
+    } finally {
+      setTypeBusy('');
+    }
+  };
+
+  const deleteType = async () => {
+    if (!selectedType) return;
+    const ok = await confirm({
+      title: `Delete type “${selectedType.name}”?`,
+      message: 'Certificates already issued with it keep their title and fields.',
+      confirmLabel: 'Delete type',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    setTypeBusy('delete');
+    try {
+      await api.delete(`/certificates/types/${selectedType.id}`);
+      const rest = types.filter((t) => t.id !== selectedType.id);
+      setTypes(rest);
+      setSelectedTypeId(rest[0]?.id ?? null);
+      setLayout(layoutFromType(rest[0]));
+      toast.success(`Type “${selectedType.name}” deleted`);
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Could not delete the type.'));
+    } finally {
+      setTypeBusy('');
+    }
+  };
+
   // ── Certificate details ──────────────────────────────────────────────────
   const [productFile, setProductFile] = useState(null);
   const [previewPhoto, setPreviewPhoto] = useState(null);
   const [productInputKey, setProductInputKey] = useState(0);
   const [productError, setProductError] = useState('');
-  const [fields, setFields] = useState(emptyFields);
+  const [base, setBase] = useState(emptyBase);       // number, date, name
+  const [values, setValues] = useState({});          // field id → value
+  const [extras, setExtras] = useState(emptyExtras); // old landscape template only
   const [freeText, setFreeText] = useState('');
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
   const [serverProblems, setServerProblems] = useState({}); // from a refused generate
 
-  const set = (k) => (e) => {
+  const setBaseField = (k) => (e) => setBase((b) => ({ ...b, [k]: e.target.value }));
+  const setValue = (id) => (e) => {
     const v = e.target.value;
-    setFields((f) => ({ ...f, [k]: v }));
-    setServerProblems((p) => (p[k] ? { ...p, [k]: undefined } : p));
+    setValues((vals) => ({ ...vals, [id]: v }));
   };
+
+  // Fields asked for in the form: the type's ticked fields, or the template's own 14
+  const formFields = customLayout ? layout.fields.filter((f) => f.enabled) : TEMPLATE_FIELDS;
+  const nameLabel = customLayout ? sentenceCase(layout.name_label, 'Name of the stone') : 'Name of the stone';
+  const photoLabel = customLayout ? sentenceCase(layout.photo_label, 'Gemstone image') : 'Gemstone photo';
 
   const onProductFileChange = async (e) => {
     const file = e.target.files?.[0] ?? null;
-    const err = imageFileError(file, MAX_PHOTO_BYTES, 'Gemstone photo');
+    const err = imageFileError(file, MAX_PHOTO_BYTES, 'Photo');
     setProductError(err);
     if (err) {
       setProductFile(null);
@@ -282,7 +381,12 @@ export function AdminGenerateCertificatePage() {
   const [preview, setPreview] = useState(null);   // { url, fields, problems }
   const [previewing, setPreviewing] = useState(false);
   const [previewError, setPreviewErrorMsg] = useState('');
-  const data = useMemo(() => cleanFields(fields), [fields]);
+  const data = useMemo(
+    () => certificateData({ base, values, layout, typeId: selectedTypeId, customLayout, extras }),
+    [base, values, layout, selectedTypeId, customLayout, extras],
+  );
+  // The preview waits until it knows which fields the template takes
+  const ready = !!selectedTemplate && !!library && !libraryLoading && (!library.supported || !!layout);
   const latestRef = useRef({});
   latestRef.current = { data, selectedTemplate, previewPhoto };
   const inFlightRef = useRef(false);
@@ -290,6 +394,7 @@ export function AdminGenerateCertificatePage() {
   const urlRef = useRef('');
 
   useEffect(() => () => { if (urlRef.current) URL.revokeObjectURL(urlRef.current); }, []);
+  useEffect(() => { setServerProblems({}); }, [data]);
 
   const runPreview = useCallback(async () => {
     if (inFlightRef.current) { staleRef.current = true; return; }
@@ -319,22 +424,25 @@ export function AdminGenerateCertificatePage() {
   }, []);
 
   useEffect(() => {
-    if (!selectedTemplate || result) return undefined;
+    if (!ready || result) return undefined;
     setPreviewing(true);
     const timer = window.setTimeout(runPreview, PREVIEW_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [data, selectedTemplate, previewPhoto, result, runPreview]);
+  }, [data, ready, previewPhoto, result, runPreview]);
 
+  // Problems by key: field ids (values), 'label:<id>' (field names), title, name_label,
+  // photo_label, layout, and the number / date / name. Any problem blocks issuing.
+  const problems = useMemo(() => ({ ...(preview?.problems || {}), ...serverProblems }), [preview, serverProblems]);
   const fieldStatus = (key) => preview?.fields?.[key];
-  const problemFor = (key) => serverProblems[key] || (PROBLEM.has(fieldStatus(key)?.status) ? fieldStatus(key).message : '');
-  const problemKeys = SECTIONS.flatMap((s) => s.fields.map((f) => f.key)).filter((k) => problemFor(k));
-  const blocked = problemKeys.length > 0;
+  const problemFor = (key) => problems[key] || (PROBLEM.has(fieldStatus(key)?.status) ? fieldStatus(key).message : '');
+  const problemCount = Object.keys(problems).length;
+  const blocked = problemCount > 0 || !!libraryError;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (saving) return;
     if (!selectedTemplate) { setError('Select a certificate template first.'); return; }
-    if (blocked) { setError('Some details won’t fit on the certificate. Please fix the fields marked in red.'); return; }
+    if (blocked) { setError('Some details won’t print properly yet. Please fix the parts marked in red.'); return; }
     setSaving(true);
     setError('');
     try {
@@ -345,7 +453,7 @@ export function AdminGenerateCertificatePage() {
       if (freeText.trim()) formData.append('free_text', freeText.trim());
       const res = await api.post('/certificates', formData, MULTIPART);
       setResult({ ...res.data, template: selectedTemplate });
-      toast.success(`Certificate ${res.data?.certificate_no || res.data?.certificate_code || ''} generated`);
+      toast.success(`Certificate ${res.data?.certificate_data?.certificate_no || res.data?.certificate_code || ''} generated`);
     } catch (err) {
       const fieldProblems = err?.response?.data?.fields;
       if (fieldProblems && typeof fieldProblems === 'object') setServerProblems(fieldProblems);
@@ -357,7 +465,9 @@ export function AdminGenerateCertificatePage() {
 
   const startAnother = () => {
     setResult(null);
-    setFields(emptyFields());
+    setBase(emptyBase());
+    setValues({});
+    setExtras(emptyExtras());
     setFreeText('');
     setProductFile(null);
     setPreviewPhoto(null);
@@ -368,6 +478,47 @@ export function AdminGenerateCertificatePage() {
 
   const resultPdf = result ? pdfUrl(result.generated_image_path) : '';
   const printedNumber = result?.certificate_data?.certificate_no || result?.certificate_code;
+
+  const valueField = (f) => {
+    const st = fieldStatus(f.id);
+    const problem = problemFor(f.id);
+    const note = !problem && (st?.status === 'shrunk' || st?.status === 'wrapped') ? st.message : '';
+    const label = f.label.trim() || 'Unnamed field';
+    return (
+      <Field key={f.id} label={label} htmlFor={`cert-v-${f.id}`} error={problem || undefined} hint={note || undefined}>
+        <Input
+          id={`cert-v-${f.id}`}
+          value={values[f.id] ?? ''}
+          onChange={setValue(f.id)}
+          placeholder={PLACEHOLDERS[f.id]}
+          maxLength={MAX_VALUE_CHARS}
+          aria-invalid={problem ? 'true' : undefined}
+          className={problem ? 'border-red-400 focus:ring-red-300' : undefined}
+        />
+      </Field>
+    );
+  };
+
+  const baseField = (key, label, props = {}, hint) => {
+    const st = fieldStatus(key);
+    const problem = problemFor(key);
+    const note = !problem && (st?.status === 'shrunk' || st?.status === 'wrapped') ? st.message : '';
+    return (
+      <Field label={label} htmlFor={`cert-${key}`} error={problem || undefined} hint={note || hint} className={props.wide ? 'sm:col-span-2' : undefined}>
+        <Input
+          id={`cert-${key}`}
+          name={key}
+          type={props.type || 'text'}
+          value={base[key]}
+          onChange={setBaseField(key)}
+          placeholder={props.placeholder}
+          maxLength={MAX_VALUE_CHARS}
+          aria-invalid={problem ? 'true' : undefined}
+          className={problem ? 'border-red-400 focus:ring-red-300' : undefined}
+        />
+      </Field>
+    );
+  };
 
   return (
     <Page title="Generate Certificate" description="Create a new gemstone identification certificate.">
@@ -453,104 +604,140 @@ export function AdminGenerateCertificatePage() {
           </div>
         </Card>
 
-        {/* ── Details + live preview ─────────────────────────────────── */}
+        {/* ── What's printed + details + live preview ──────────────────── */}
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2 items-start">
-          <Card
-            title="Certificate Details"
-            subtitle={selectedTemplate ? `Template: ${selectedTemplate}. The preview updates as you type.` : 'Select a template above first.'}
-          >
-            {result ? (
-              <div className="space-y-3 text-sm text-espresso/80">
-                <p>
-                  Certificate <strong>{printedNumber}</strong> was issued. Customers can verify it at the
-                  <strong> Verify Certificate</strong> page with this number.
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  <Button onClick={startAnother}>Make another certificate</Button>
-                  <Button variant="outline" to="/admin/certificates">View all</Button>
-                </div>
-              </div>
-            ) : (
-              <form onSubmit={handleSubmit} className="space-y-4" noValidate>
-                <Field
-                  label="Gemstone photo (optional)"
-                  htmlFor="cert-photo"
-                  hint="Fills the photo frame (centre of the photo is kept). PNG, JPG or WebP · max 8 MB."
-                  error={productError || undefined}
-                >
-                  <FileInput id="cert-photo" key={productInputKey} accept={IMAGE_ACCEPT} onChange={onProductFileChange} />
-                </Field>
+          <div className="min-w-0 space-y-6">
+            {!result && (
+              <Card
+                title="What’s printed on the certificate"
+                subtitle="Choose the type, then tick, rename, reorder, add or remove fields. The preview shows the result."
+              >
+                {!selectedTemplate ? (
+                  <p className="text-sm text-espresso/60">Select a template above first.</p>
+                ) : libraryError ? (
+                  <Alert
+                    tone="error"
+                    action={<Button size="sm" variant="outline" onClick={() => fetchLibrary(selectedTemplate)}>Retry</Button>}
+                  >
+                    {libraryError}
+                  </Alert>
+                ) : !library || libraryLoading ? (
+                  <p className="text-xs text-espresso/60">Loading…</p>
+                ) : !library.supported ? (
+                  <Alert tone="info">
+                    The template “{selectedTemplate}” has a fixed title and fields, so they can’t be changed here.
+                    Choose the standard BhaktiJyot template to pick your own.
+                  </Alert>
+                ) : typesError ? (
+                  <Alert tone="error" action={<Button size="sm" variant="outline" onClick={fetchTypes}>Retry</Button>}>
+                    {typesError}
+                  </Alert>
+                ) : typesLoading || !layout ? (
+                  <p className="text-xs text-espresso/60">Loading certificate types…</p>
+                ) : (
+                  <CertificateLayoutEditor
+                    types={types}
+                    selectedTypeId={selectedTypeId}
+                    onSelectType={selectType}
+                    layout={layout}
+                    setLayout={setLayout}
+                    savedLayout={savedLayout}
+                    library={library}
+                    problems={problems}
+                    busy={typeBusy}
+                    onSaveType={saveType}
+                    onSaveAsNew={() => { setNewTypeError(''); setNewTypeOpen(true); }}
+                    onDeleteType={deleteType}
+                  />
+                )}
+              </Card>
+            )}
 
-                {SECTIONS.map((section) => (
-                  <div key={section.title}>
-                    <p className="text-xs font-semibold text-espresso/60 uppercase tracking-wide mb-2">{section.title}</p>
+            <Card
+              title="Certificate Details"
+              subtitle={selectedTemplate ? 'The preview updates as you type.' : 'Select a template above first.'}
+            >
+              {result ? (
+                <div className="space-y-3 text-sm text-espresso/80">
+                  <p>
+                    Certificate <strong>{printedNumber}</strong> was issued. Customers can verify it at the
+                    <strong> Verify Certificate</strong> page with this number.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button onClick={startAnother}>Make another certificate</Button>
+                    <Button variant="outline" to="/admin/certificates">View all</Button>
+                  </div>
+                </div>
+              ) : (
+                <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+                  <Field
+                    label={`${photoLabel} (optional)`}
+                    htmlFor="cert-photo"
+                    hint="Fills the photo frame (centre of the photo is kept). PNG, JPG or WebP · max 8 MB."
+                    error={productError || undefined}
+                  >
+                    <FileInput id="cert-photo" key={productInputKey} accept={IMAGE_ACCEPT} onChange={onProductFileChange} />
+                  </Field>
+
+                  <div>
+                    <p className="text-xs font-semibold text-espresso/60 uppercase tracking-wide mb-2">Identification</p>
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      {section.fields.map((f) => {
-                        const st = fieldStatus(f.key);
-                        const problem = problemFor(f.key);
-                        const note = !problem && (st?.status === 'shrunk' || st?.status === 'wrapped') ? st.message : '';
-                        return (
-                          <Field
-                            key={f.key}
-                            label={f.label}
-                            htmlFor={`cert-${f.key}`}
-                            className={f.wide ? 'sm:col-span-2' : undefined}
-                            error={problem || undefined}
-                            hint={note || f.hint}
-                          >
-                            <Input
-                              id={`cert-${f.key}`}
-                              name={f.key}
-                              type={f.type || 'text'}
-                              value={fields[f.key]}
-                              onChange={set(f.key)}
-                              placeholder={f.placeholder}
-                              maxLength={MAX_VALUE_CHARS}
-                              aria-invalid={problem ? 'true' : undefined}
-                              className={problem ? 'border-red-400 focus:ring-red-300' : undefined}
-                            />
-                          </Field>
-                        );
-                      })}
+                      {baseField('certificate_no', 'Certificate No', { placeholder: 'e.g. BJ-2026-001' },
+                        'Leave empty for an automatic number. Customers can verify with either.')}
+                      {baseField('issue_date', 'Date of issue', { type: 'date' })}
+                      {baseField('stone_name', nameLabel, { wide: true, placeholder: customLayout && /rudraksh/i.test(layout.name) ? 'e.g. 5 Mukhi Rudraksha' : 'e.g. Yellow Sapphire (Pukhraj)' })}
                     </div>
                   </div>
-                ))}
 
-                {/* Old landscape template only */}
-                <details className="text-xs text-espresso/60">
-                  <summary className="cursor-pointer font-semibold uppercase tracking-wide text-espresso/60 mb-2">Old landscape template only ▸</summary>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 mt-2">
-                    <Field label="Size" htmlFor="cert-size">
-                      <Input id="cert-size" name="size" value={fields.size} onChange={set('size')} placeholder="e.g. 8.2 × 6.1 mm" maxLength={MAX_VALUE_CHARS} />
-                    </Field>
-                    <Field label="Report For" htmlFor="cert-report_for">
-                      <Input id="cert-report_for" name="report_for" value={fields.report_for} onChange={set('report_for')} placeholder="Customer name" maxLength={MAX_VALUE_CHARS} />
-                    </Field>
+                  <div>
+                    <p className="text-xs font-semibold text-espresso/60 uppercase tracking-wide mb-2">
+                      {customLayout ? `${layout.name.trim() || 'Certificate'} details` : 'Details'}
+                    </p>
+                    {formFields.length > 0 ? (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">{formFields.map(valueField)}</div>
+                    ) : (
+                      <p className="text-sm text-espresso/60">No fields are ticked. Tick some in “What’s printed on the certificate”.</p>
+                    )}
                   </div>
-                  <Field label="Free text" htmlFor="cert-free-text" hint="Extra notes on the landscape template." className="mt-3">
-                    <Textarea id="cert-free-text" rows={2} value={freeText} onChange={(e) => setFreeText(e.target.value)} placeholder="Additional notes..." />
-                  </Field>
-                </details>
 
-                {blocked && (
-                  <Alert tone="error">
-                    {problemKeys.length === 1 ? 'One field doesn’t' : `${problemKeys.length} fields don’t`} fit on the certificate yet.
-                    Shorten {problemKeys.length === 1 ? 'it' : 'them'} (marked in red) to continue.
-                  </Alert>
-                )}
-                {error && !blocked && <Alert tone="error">{error}</Alert>}
+                  {/* Old landscape template only */}
+                  {!customLayout && (
+                    <details className="text-xs text-espresso/60">
+                      <summary className="cursor-pointer font-semibold uppercase tracking-wide text-espresso/60 mb-2">Old landscape template only ▸</summary>
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 mt-2">
+                        <Field label="Size" htmlFor="cert-size">
+                          <Input id="cert-size" name="size" value={extras.size} onChange={(e) => setExtras((x) => ({ ...x, size: e.target.value }))} placeholder="e.g. 8.2 × 6.1 mm" maxLength={MAX_VALUE_CHARS} />
+                        </Field>
+                        <Field label="Report For" htmlFor="cert-report_for">
+                          <Input id="cert-report_for" name="report_for" value={extras.report_for} onChange={(e) => setExtras((x) => ({ ...x, report_for: e.target.value }))} placeholder="Customer name" maxLength={MAX_VALUE_CHARS} />
+                        </Field>
+                      </div>
+                      <Field label="Free text" htmlFor="cert-free-text" hint="Extra notes on the landscape template." className="mt-3">
+                        <Textarea id="cert-free-text" rows={2} value={freeText} onChange={(e) => setFreeText(e.target.value)} placeholder="Additional notes..." />
+                      </Field>
+                    </details>
+                  )}
 
-                <div className="flex gap-2">
-                  <Button type="submit" disabled={saving || !selectedTemplate || blocked} className="flex-1">
-                    {saving ? 'Generating…' : 'Generate Certificate'}
-                  </Button>
-                  <Button variant="outline" to="/admin/certificates">
-                    View all
-                  </Button>
-                </div>
-              </form>
-            )}
-          </Card>
+                  {problemCount > 0 && (
+                    <Alert tone="error">
+                      {problemCount === 1 ? 'One thing doesn’t' : `${problemCount} things don’t`} print properly yet.
+                      Fix the parts marked in red{customLayout ? ' (the title, tags and field names are in “What’s printed on the certificate”)' : ''} to continue.
+                    </Alert>
+                  )}
+                  {error && problemCount === 0 && <Alert tone="error">{error}</Alert>}
+
+                  <div className="flex gap-2">
+                    <Button type="submit" disabled={saving || !selectedTemplate || blocked || !ready} className="flex-1">
+                      {saving ? 'Generating…' : 'Generate Certificate'}
+                    </Button>
+                    <Button variant="outline" to="/admin/certificates">
+                      View all
+                    </Button>
+                  </div>
+                </form>
+              )}
+            </Card>
+          </div>
 
           <Card
             className="lg:sticky lg:top-6"
@@ -607,13 +794,23 @@ export function AdminGenerateCertificatePage() {
                   )}
                 </div>
                 {previewError && <Alert tone="warning">{previewError}</Alert>}
-                {!previewError && preview && !blocked && (
+                {!previewError && preview && problemCount === 0 && (
                   <p className="text-[11px] text-espresso/60">Everything fits. Text that was too wide was printed a little smaller or on two lines.</p>
                 )}
               </div>
             )}
           </Card>
         </div>
+
+        <NewTypeDialog
+          open={newTypeOpen}
+          initialName={layout && !types.some((t) => t.name.toLowerCase() === layout.name.trim().toLowerCase()) ? layout.name.trim() : ''}
+          maxChars={library?.limits?.title ?? 40}
+          saving={typeBusy === 'create'}
+          error={newTypeError}
+          onSave={createType}
+          onClose={() => setNewTypeOpen(false)}
+        />
 
       </div>
     </Page>

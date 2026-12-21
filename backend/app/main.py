@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import inspect as sa_inspect, text
 
-from app.api import auth, categories, products, certificates, reviews, site_config, orders, consultations, instagram
+from app.api import auth, categories, products, certificates, certificate_types, reviews, site_config, orders, consultations, instagram
 from app.api import admin_stats
 from app.core.config import settings
 from app.core.security import INSECURE_ADMIN_PASSWORDS, INSECURE_JWT_SECRETS
@@ -130,6 +130,7 @@ def create_app() -> FastAPI:
     app.include_router(categories.router, prefix=settings.API_V1_STR)
     app.include_router(products.router, prefix=settings.API_V1_STR)
     app.include_router(certificates.router, prefix=settings.API_V1_STR)
+    app.include_router(certificate_types.router, prefix=settings.API_V1_STR)
     app.include_router(reviews.router, prefix=settings.API_V1_STR)
     app.include_router(site_config.router, prefix=settings.API_V1_STR)
     app.include_router(orders.router, prefix=settings.API_V1_STR)

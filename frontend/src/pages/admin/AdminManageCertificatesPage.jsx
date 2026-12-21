@@ -142,7 +142,11 @@ export function AdminManageCertificatesPage() {
                     <tr key={c.id} className="hover:bg-ivory">
                       <td className="px-4 py-3 whitespace-nowrap">
                         <div className="font-semibold text-espresso">{c.certificate_data?.certificate_no || c.certificate_code}</div>
-                        {c.certificate_data?.stone_name && <div className="text-xs text-espresso/70">{c.certificate_data.stone_name}</div>}
+                        {(c.certificate_data?.stone_name || c.certificate_data?.title) && (
+                          <div className="text-xs text-espresso/70">
+                            {[c.certificate_data?.title, c.certificate_data?.stone_name].filter(Boolean).join(' · ')}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-espresso/80 whitespace-nowrap">{formatDateTime(c.created_at)}</td>
                       <td className="px-4 py-3">

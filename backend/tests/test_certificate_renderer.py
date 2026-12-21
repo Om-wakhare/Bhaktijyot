@@ -135,11 +135,134 @@ def test_full_certificate_is_identical_every_time():
 
 
 def test_fonts_are_bundled_and_complete():
-    for face in (cr.VALUE_FACE, cr.HEADER_FACE, cr.STONE_FACE, cr.DEVANAGARI_FACE):
+    for face in (cr.VALUE_FACE, cr.HEADER_FACE, cr.STONE_FACE, cr.DEVANAGARI_FACE,
+                 cr.LABEL_FACE, cr.TITLE_FACE, cr.TAG_FACE):
         assert face.path.is_file(), face.path
         assert len(face.codepoints) > 300
     for ch in "₹पु":
         assert cr.DEVANAGARI_FACE.covers(ch)
+
+
+# ── Choosing fields, title and tags ───────────────────────────────────────────
+
+BASE = {"certificate_no": "BJ-2026-0042", "issue_date": "2026-11-28", "stone_name": "Yellow Sapphire"}
+
+
+def _rows(n, value="Sample value"):
+    labels = [f.label for f in cr.DEFAULT_FIELDS] + ["Size", "Fluorescence", "Extra one", "Extra two"]
+    icons = list(cr.ICONS)
+    return [{"id": f"f{i}", "label": labels[i % len(labels)], "icon": icons[i % len(icons)], "value": value}
+            for i in range(n)]
+
+
+def test_default_fields_keep_the_template_untouched():
+    legacy = dict(BASE, colour="Golden Yellow", weight="5.25 Cts")
+    as_rows = dict(BASE, title="NATURAL GEMSTONE", name_label="name of the stone", photo_label="Gemstone Image",
+                   rows=[{"id": f.id, "label": f.label, "icon": f.icon, "value": legacy.get(f.id, "")}
+                         for f in cr.DEFAULT_FIELDS])
+    assert cr.plan_portrait(as_rows, SCALE).parts == frozenset()
+    a, _ = cr.render_certificate(TEMPLATE, None, legacy, None, "SAME")
+    b, _ = cr.render_certificate(TEMPLATE, None, as_rows, None, "SAME")
+    assert a.tobytes() == b.tobytes(), "default fields given as a list must print exactly like before"
+
+
+def test_rows_never_overlap_for_any_number_of_fields():
+    erase = [tuple(v * SCALE for v in box) for box in cr.ERASE["rows"]]
+
+    def within(box, area, tol=1.0):
+        return box[0] >= area[0] - tol and box[1] >= area[1] - tol and box[2] <= area[2] + tol and box[3] <= area[3] + tol
+
+    for n in range(1, cr.MAX_ROWS + 1):
+        geoms = cr.plan_rows(n)
+        assert geoms is not None and len(geoms) == n, n
+        assert sum(g.col == 0 for g in geoms) >= sum(g.col == 1 for g in geoms), "left column is never shorter"
+        boxes = []
+        for i, g in enumerate(geoms):
+            row = cr.CertRow(f"r{i}", "Label", "cut")
+            r = cr.ICON_R * g.f
+            cx, cy = cr.ICON_X[g.col], g.baseline - cr.ICON_DY * g.f
+            icon = tuple(v * SCALE for v in (cx - r, cy - r, cx + r, cy + r))
+            for name, box in (("icon", icon), ("label", _box(cr.label_slot(row, g))),
+                              ("value", _box(cr.value_slot(row, g)))):
+                assert within(box, erase[g.col]), f"{n} fields: row {i} {name} leaves the erased area"
+                boxes.append((f"row {i} {name}", box))
+            if g.col == 1:
+                assert g.underline < cr.QR_FRAME_TOP - 6, f"{n} fields: right row {i} runs into the QR frame"
+        for i, (ka, a) in enumerate(boxes):
+            for kb, b in boxes[i + 1:]:
+                apart = a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1]
+                assert apart, f"{n} fields: {ka} and {kb} overlap"
+    assert cr.plan_rows(cr.MAX_ROWS + 1) is None
+
+
+def test_labels_stay_inside_their_boxes():
+    labels = ["Color", "Refractive Index (RI)", "Specific Gravity", "Mukhi (Faces)", "Test Method",
+              "पुखराज", "Weight (Ratti / Carat)", "W" * 30]
+    for n in (14, 16):
+        for g in cr.plan_rows(n)[:2] + cr.plan_rows(n)[-2:]:
+            for text in labels:
+                slot = cr.label_slot(cr.CertRow("x", text, "cut"), g)
+                fit = cr.fit_slot(text, slot, SCALE)
+                if fit.status in cr.PROBLEM_STATUSES:
+                    assert fit.message
+                    continue
+                bb = _ink_bbox(fit, slot)
+                x0, y0, x1, y1 = _box(slot)
+                assert bb[0] >= x0 - 1 and bb[1] >= y0 - 1 and bb[2] <= x1 + 1 and bb[3] <= y1 + 1, (n, text, bb)
+
+
+def test_layout_problems_are_reported():
+    fits = cr.plan_portrait(dict(BASE, rows=_rows(cr.MAX_ROWS + 1)), SCALE).fits
+    assert fits["layout"].status == "invalid" and "16" in fits["layout"].message
+    fits = cr.plan_portrait(dict(BASE, title="  ", rows=[{"id": "a", "label": "", "icon": "cut", "value": "x"}]),
+                            SCALE).fits
+    assert fits["title"].status == "invalid"
+    assert fits["label:a"].status == "invalid"
+    fits = cr.plan_portrait(dict(BASE, title="Natural Rudraksha and Other Sacred Beads From Nepal",
+                                 name_label="Name of the rudraksha bead from Nepal", rows=_rows(3)), SCALE).fits
+    assert fits["title"].status == "too_long" and fits["name_label"].status == "too_long"
+    fits = cr.plan_portrait(dict(BASE, title="Natural Rudraksha", name_label="Name of the Rudraksha",
+                                 photo_label="Rudraksha Image", rows=_rows(11)), SCALE).fits
+    assert not cr.problems_of(fits), cr.problems_of(fits)
+    try:
+        cr.generate_certificate_image(TEMPLATE, None, dict(BASE, rows=_rows(cr.MAX_ROWS + 1)), None, "TOOMANY")
+    except cr.CertificateTextError as exc:
+        assert "layout" in exc.problems
+    else:
+        raise AssertionError("a certificate with 17 fields was issued")
+
+
+def test_erased_rows_leave_nothing_behind():
+    image, fits = cr.render_certificate(TEMPLATE, None, dict(BASE, rows=_rows(1, value="")), None, "ERASED")
+    assert not cr.problems_of(fits)
+    lum = image.convert("L")
+    # everything below the single remaining row, in both columns, must be bare paper again
+    for box in ((66, 680, 507, 1036), (538, 615, 982, 928)):
+        region = lum.crop(tuple(round(v * SCALE) for v in box))
+        assert region.getextrema()[0] > 200, f"old print left in {box}: darkest {region.getextrema()[0]}"
+
+
+def test_other_designs_are_not_changed():
+    with tempfile.TemporaryDirectory() as d:
+        plain = Path(d) / "plain.png"
+        Image.new("RGB", (cr.DESIGN_W, cr.DESIGN_H), (250, 245, 235)).save(plain)
+        assert not cr.template_supports_layout(plain)
+        _, fits = cr.render_certificate(plain, None, dict(BASE, rows=_rows(3)), None, "OTHER")
+        assert "layout" in cr.problems_of(fits)
+        _, fits = cr.render_certificate(plain, None, dict(BASE, colour="Red"), None, "OTHER")
+        assert not cr.problems_of(fits)          # default fields still print on any portrait template
+    assert cr.template_supports_layout(TEMPLATE)
+
+
+def test_icons_are_cut_from_the_template():
+    sprites = cr._icon_sprites(*cr._stamp(TEMPLATE))
+    assert set(sprites) == set(cr.ICONS)
+    for key, im in sprites.items():
+        w, h = im.size
+        assert im.getpixel((0, 0))[3] == 0, f"{key}: corner should be transparent"
+        assert sum(im.getpixel((w // 2 - round(w * 0.33), h // 2))[:3]) < 3 * 90, f"{key}: no dark disc"
+    lib = cr.field_library(TEMPLATE)
+    assert lib["supported"] and all(i["image"].startswith("data:image/png;base64,") for i in lib["icons"])
 
 
 if __name__ == "__main__":

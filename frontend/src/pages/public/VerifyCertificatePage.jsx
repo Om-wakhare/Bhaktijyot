@@ -27,10 +27,48 @@ const CERT_FIELDS = [
   ['on_behalf',        'On Behalf Of'],
 ];
 
-function presentFields(data) {
+const text = (v) => (v === null || v === undefined || typeof v === 'object' ? '' : String(v).trim());
+
+/** "NAME OF THE RUDRAKSHA" → "Name of the rudraksha". */
+function sentenceCase(value, fallback) {
+  const t = text(value).replace(/\s+/g, ' ');
+  return t ? t.charAt(0).toUpperCase() + t.slice(1).toLowerCase() : fallback;
+}
+
+const longDate = (d) => d.toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' });
+
+/** "2026-12-21" → "21 December 2026" (other text is shown as written). */
+function readableDate(value) {
+  const t = text(value);
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(t);
+  return m ? longDate(new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]))) : t;
+}
+
+/**
+ * Details shown under the certificate. The number is already shown as "Certificate ID",
+ * and the printed date only when it differs from "Issued On".
+ */
+function presentFields(data, issuedOn) {
   if (!data || typeof data !== 'object') return [];
+  const printedDate = readableDate(data.issue_date);
+  const dateRow = printedDate && printedDate !== issuedOn
+    ? { key: 'issue_date', label: 'Date of Issue', value: printedDate }
+    : null;
+  // Certificates that list their own fields (chosen by the admin), in print order
+  if (Array.isArray(data.rows)) {
+    const rows = data.rows
+      .filter((r) => r && typeof r === 'object' && text(r.value))
+      .map((r, i) => ({ key: `row-${i}`, label: text(r.label) || 'Detail', value: text(r.value) }));
+    return [
+      { key: 'stone_name', label: sentenceCase(data.name_label, 'Name'), value: text(data.stone_name) },
+      ...rows,
+      dateRow,
+    ].filter((f) => f?.value);
+  }
   return CERT_FIELDS
     .map(([key, label]) => {
+      if (key === 'certificate_no') return null;
+      if (key === 'issue_date') return dateRow;
       const raw = data[key];
       if (raw === null || raw === undefined) return null;
       const value = typeof raw === 'object' ? '' : String(raw).trim();
@@ -87,7 +125,8 @@ export function VerifyCertificatePage() {
     else setSearchParams({ code: value }, { replace: true }); // keeps the result shareable
   };
 
-  const fields = result ? presentFields(result.certificate_data) : [];
+  const issuedOn = result?.created_at ? longDate(new Date(result.created_at)) : '';
+  const fields = result ? presentFields(result.certificate_data, issuedOn) : [];
   const freeText = typeof result?.free_text === 'string' ? result.free_text.trim() : '';
   const certImage = result?.generated_image_path ? mediaUrl(result.generated_image_path) : '';
   const stoneImage = result?.product_image_path ? mediaUrl(result.product_image_path) : '';
@@ -189,12 +228,10 @@ export function VerifyCertificatePage() {
                     <dt className="text-xs text-espresso/70 uppercase tracking-wider mb-1">Certificate ID</dt>
                     <dd className="font-semibold text-espresso font-mono break-all">{result.certificate_data?.certificate_no || result.certificate_code}</dd>
                   </div>
-                  {result.created_at && (
+                  {issuedOn && (
                     <div>
                       <dt className="text-xs text-espresso/70 uppercase tracking-wider mb-1">Issued On</dt>
-                      <dd className="font-medium text-espresso">
-                        {new Date(result.created_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })}
-                      </dd>
+                      <dd className="font-medium text-espresso">{issuedOn}</dd>
                     </div>
                   )}
                 </dl>
@@ -202,7 +239,9 @@ export function VerifyCertificatePage() {
 
               {fields.length > 0 && (
                 <div>
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-gold-700 mb-2">Gemstone Details</h3>
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-gold-700 mb-2">
+                    {text(result.certificate_data?.title) ? `${text(result.certificate_data.title)} Details` : 'Gemstone Details'}
+                  </h3>
                   <dl className="divide-y divide-gold/20 border-y border-gold/20 text-sm">
                     {fields.map((f) => (
                       <div key={f.key} className="grid grid-cols-[minmax(0,2fr),minmax(0,3fr)] gap-3 py-2">

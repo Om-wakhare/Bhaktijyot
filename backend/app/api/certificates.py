@@ -18,7 +18,11 @@ from app.core.security import get_current_admin
 from app.db.session import get_db
 from app.models.certificate import Certificate
 from app.schemas.certificate import CertificateListResponse, CertificateRead
+from app.schemas.certificate_type import FIELD_ID, RESERVED_IDS
 from app.services.certificate_renderer import (
+    DEFAULT_ICON,
+    ICONS,
+    PROBLEM_STATUSES,
     SLOT_KEYS,
     CertificateTextError,
     clean_text,
@@ -56,7 +60,46 @@ def _check_image_bytes(content: bytes, max_bytes: int, what: str) -> None:
 
 # Fields a certificate can carry (portrait slots + legacy landscape fields)
 _DATA_KEYS = set(SLOT_KEYS) | {"size", "report_for"}
+# What the certificate shows: title, tags, and its own list of fields ("rows")
+_LAYOUT_TEXT_KEYS = {"title", "name_label", "photo_label"}
 MAX_VALUE_CHARS = 200  # hard ceiling; whether text fits is decided by the renderer
+MAX_LAYOUT_CHARS = 100  # same for titles, tags and field names
+MAX_SENT_ROWS = 40      # more than the renderer's 16 is reported as a problem, not an error
+
+
+def _clean_value(key: str, value: Any, max_chars: int) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        raise HTTPException(400, f"{key} must be text")
+    text = clean_text(value)
+    if len(text) > max_chars:
+        raise HTTPException(400, f"{key} is longer than {max_chars} characters")
+    return text
+
+
+def _parse_rows(value: Any) -> List[Dict[str, str]]:
+    if not isinstance(value, list):
+        raise HTTPException(400, "rows must be a list of fields")
+    if len(value) > MAX_SENT_ROWS:
+        raise HTTPException(400, f"A certificate can't list more than {MAX_SENT_ROWS} fields")
+    rows: List[Dict[str, str]] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            raise HTTPException(400, "Each field must be an object")
+        rid = str(item.get("id") or "").strip()
+        if not FIELD_ID.match(rid) or rid in RESERVED_IDS or rid in seen:
+            raise HTTPException(400, "Each field needs its own id (lowercase letters, digits, '-' or '_')")
+        seen.add(rid)
+        icon = item.get("icon")
+        rows.append({
+            "id": rid,
+            "label": _clean_value("Field name", item.get("label"), MAX_LAYOUT_CHARS),
+            "icon": icon if icon in ICONS else DEFAULT_ICON,
+            "value": _clean_value(f"Value of {rid}", item.get("value"), MAX_VALUE_CHARS),
+        })
+    return rows
 
 
 def _parse_certificate_data(raw: Optional[str]) -> Dict[str, Any]:
@@ -74,13 +117,18 @@ def _parse_certificate_data(raw: Optional[str]) -> Dict[str, Any]:
         if key == "qr_image_path" and value:
             data[key] = str(value)
             continue
+        if key == "rows" and value is not None:
+            data["rows"] = _parse_rows(value)
+            continue
+        if key in _LAYOUT_TEXT_KEYS and value is not None:
+            data[key] = _clean_value(key, value, MAX_LAYOUT_CHARS)   # kept even if empty: reported
+            continue
+        if key == "type_id" and isinstance(value, int) and not isinstance(value, bool):
+            data[key] = value
+            continue
         if key not in _DATA_KEYS or value is None:
             continue
-        if not isinstance(value, (str, int, float)):
-            raise HTTPException(400, f"{key} must be text")
-        text = clean_text(value)
-        if len(text) > MAX_VALUE_CHARS:
-            raise HTTPException(400, f"{key} is longer than {MAX_VALUE_CHARS} characters")
+        text = _clean_value(key, value, MAX_VALUE_CHARS)
         if text:
             data[key] = text
     return data
@@ -108,14 +156,19 @@ async def _read_photo(product_image: Optional[UploadFile]) -> Optional[tuple[byt
     return content, ext
 
 
-def _text_problem_response(problems: Dict[str, str]) -> JSONResponse:
+def _text_problem_response(problems: Dict[str, str], data: Optional[Dict[str, Any]] = None) -> JSONResponse:
     labels = {
         "certificate_no": "Certificate ID", "issue_date": "Date of issue", "stone_name": "Name of the stone",
         "colour": "Colour", "shape": "Shape", "transparency": "Transparency", "hardness": "Hardness",
         "magnification": "Magnification", "treatment": "Treatment", "remark": "Remark", "on_behalf": "On behalf",
         "weight": "Weight", "cut": "Cut", "ri": "Refractive index", "specific_gravity": "Specific gravity",
         "observation": "Observation", "origin": "Origin",
+        "title": "Title", "name_label": "Tag under the name", "photo_label": "Tag under the photo",
+        "layout": "Fields",
     }
+    for row in (data or {}).get("rows") or []:
+        labels[row["id"]] = row["label"] or "Unnamed field"
+        labels[f"label:{row['id']}"] = f"Name of field “{row['label']}”" if row["label"] else "Field name"
     summary = " · ".join(f"{labels.get(k, k)}: {v}" for k, v in problems.items())
     return JSONResponse(status_code=422, content={
         "detail": f"Some details won't print properly. {summary}",
@@ -214,7 +267,7 @@ async def preview_certificate_endpoint(
     jpeg, report = await run_in_threadpool(
         preview_certificate, bg_path, io.BytesIO(photo[0]) if photo else None, data,
     )
-    problems = {k: v["message"] for k, v in report.items() if v["status"] in ("too_long", "unprintable")}
+    problems = {k: v["message"] for k, v in report.items() if v["status"] in PROBLEM_STATUSES}
     if data.get("certificate_no") and _number_taken(db, data["certificate_no"]):
         problems["certificate_no"] = "A certificate with this number already exists. Use a different number."
         report["certificate_no"] = {**report.get("certificate_no", {}), "status": "duplicate",
@@ -287,7 +340,7 @@ async def create_certificate(
             certificate_code=certificate_code,
         )
     except CertificateTextError as exc:
-        return _text_problem_response(exc.problems)
+        return _text_problem_response(exc.problems, parsed_data)
 
     # Keep the gemstone photo only once the certificate exists
     product_rel_path: Optional[str] = None
